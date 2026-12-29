@@ -9,11 +9,11 @@
 import Foundation
 
 public enum AnisetteConstants {
-    public static let defaultClientInfo     = "<MacBookPro18,3> <macOS;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
-    public static let defaultUserAgent      = "AuthKit/1 (Macintosh; OS X 26.6) (com.apple.akd/1.0)"
+    public static let defaultClientInfo     = "<MacBookPro17,1> <Mac OS X;27.2.1;26B131> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+    public static let defaultUserAgent      = "akd/1.0 CFNetwork/3896.200.61 Darwin/27.2.0"
     public static let defaultRoutingInfo    = "17106176"    // 0x01050500 default US routing code 
     public static let defaultLocalUserID    = "0000000000000000000000000000000000000000000000000000000000000001"
-    public static let defaultSerialNumber   = "0"
+    public static let defaultSerialNumber   = "C02000000000"
     public static let defaultLocale         = "en_US"
     public static let defaultTimeZone       = "UTC"
     public static let posixLocaleIdentifier = "en_US_POSIX"
@@ -21,6 +21,25 @@ public enum AnisetteConstants {
 
     public enum URLs {
         public static let grandSlamLookup = URL(string: "https://gsa.apple.com/grandslam/GsService2/lookup")!
+    }
+
+    // Xcode identity Apple now requires on GrandSlam-facing requests (incl. provisioning).
+    public enum Identity {
+        public static let clientBundleID = "com.apple.dt.Xcode"
+        public static let clientAppName  = "Xcode"
+        public static let appInfo        = "com.apple.gs.xcode.auth"
+        public static let xcodeVersion   = "27.0 (27A5218g)"
+    }
+
+    /// Serial used whenever a request would otherwise carry "0" or no serial.
+    public static func normalizedSerial(_ serial: String?) -> String {
+        guard let serial, !serial.isEmpty, serial != "0" else { return defaultSerialNumber }
+        return serial
+    }
+
+    /// "<macOS;" is answered with HTTP 503; "<Mac OS X;" is the accepted spelling.
+    public static func normalizedClientInfo(_ clientInfo: String) -> String {
+        clientInfo.replacingOccurrences(of: "<macOS;", with: "<Mac OS X;")
     }
 
     public enum Headers {
