@@ -137,22 +137,50 @@ extension AnisetteClient {
         customHeaders: AnisetteRequestHeaders?,
         provider: any AnisetteDataProvider
     ) async throws -> (headers: [String: String], newBlob: Data?) {
+        let provisioner: () async throws -> Data = {
+            try await self.runProvisioningFlow(identifier: identifier, headers: customHeaders, provider: provider)
+        }
         let (adiPbData, generatedBlob, cleanup) = try await resolveProvisioningBlob(
             identifier: identifier,
             storage: storage,
-            headers: customHeaders
-        ) {
-            try await self.runProvisioningFlow(identifier: identifier, headers: customHeaders, provider: provider)
-        }
+            headers: customHeaders,
+            provisioner: provisioner
+        )
         defer { cleanup() }
 
-        let response = try await provider.getAnisetteHeaders(
-            libDir: libDir?.path ?? "",
-            provisioningDir: provisioningDir.path,
-            identifier: identifier.uuidBytes,
-            adiPb: [UInt8](adiPbData)
-        )
+        let response: AnisetteDataResponse
+        do {
+            response = try await provider.getAnisetteHeaders(
+                libDir: libDir?.path ?? "",
+                provisioningDir: provisioningDir.path,
+                identifier: identifier.uuidBytes,
+                adiPb: [UInt8](adiPbData)
+            )
+        } catch {
+            // -45061 (reprovision required): the stored adi.pb was made by another server and
+            // Apple refuses it. Discard it, provision a fresh one and retry exactly once,
+            // instead of skipping every V3 server (fix 4).
+            guard Self.isReprovisionRequired(error), generatedBlob == nil else { throw error }
+            verboseLog("[AnisetteKit] getAnisetteHeaders refused with -45061; re-provisioning a fresh adi.pb and retrying once...")
+            let freshBlob = try await provisioner()
+            response = try await provider.getAnisetteHeaders(
+                libDir: libDir?.path ?? "",
+                provisioningDir: provisioningDir.path,
+                identifier: identifier.uuidBytes,
+                adiPb: [UInt8](freshBlob)
+            )
+            return buildHeaders(response: response, identifier: identifier, customHeaders: customHeaders, generatedBlob: freshBlob)
+        }
 
+        return buildHeaders(response: response, identifier: identifier, customHeaders: customHeaders, generatedBlob: generatedBlob)
+    }
+
+    private func buildHeaders(
+        response: AnisetteDataResponse,
+        identifier: UUID,
+        customHeaders: AnisetteRequestHeaders?,
+        generatedBlob: Data?
+    ) -> (headers: [String: String], newBlob: Data?) {
         let headers = AnisetteRequestHeaders.defaultHeaders
             .applyingOverrides(customHeaders)
             .with {
@@ -163,9 +191,18 @@ extension AnisetteClient {
                 if $0.date == nil && $0.clientTime == nil { $0.date = Date() }
                 if customHeaders?.clientInfo == nil { $0.clientInfo = self.clientInfo }
                 if customHeaders?.userAgent == nil { $0.userAgent = self.userAgent }
+                $0.serialNumber = AnisetteConstants.normalizedSerial($0.serialNumber)
+                if let info = $0.clientInfo { $0.clientInfo = AnisetteConstants.normalizedClientInfo(info) }
             }
 
         return (AnisetteHeadersDTO.toDictionary(from: headers), generatedBlob)
+    }
+
+    /// -45061 surfaces either as a GrandSlam status code in a provider payload or in an
+    /// error message; the provider may belong to a different package, so match on text.
+    static func isReprovisionRequired(_ error: Error) -> Bool {
+        let text = String(describing: error) + " " + error.localizedDescription
+        return text.contains("-45061") || text.localizedCaseInsensitiveContains("reprovision")
     }
 
     private func resolveProvisioningBlob(
@@ -340,12 +377,23 @@ extension AnisetteClient {
                 if $0.date == nil && $0.clientTime == nil { $0.date = Date() }
                 if customHeaders?.clientInfo == nil { $0.clientInfo = self.clientInfo }
                 if customHeaders?.userAgent == nil { $0.userAgent = self.userAgent }
+                // Never send serial "0"/none to Apple: it answers -29004 (fix 2).
+                $0.serialNumber = AnisetteConstants.normalizedSerial($0.serialNumber)
+                // Never send "<macOS;": it is answered with HTTP 503 (fix 5).
+                if let info = $0.clientInfo { $0.clientInfo = AnisetteConstants.normalizedClientInfo(info) }
             }
 
         let dict = AnisetteHeadersDTO.toDictionary(from: headers)
         for (k, v) in dict {
             req.setValue(v, forHTTPHeaderField: k)
         }
+
+        // Provisioning requests (lookup/SPIM/PTM) carry the same Xcode identity as the
+        // GrandSlam sign-in itself, or Apple answers -29004 here too (fixes 1 + 3).
+        req.setValue(AnisetteConstants.Identity.clientBundleID, forHTTPHeaderField: "X-Apple-I-Client-Bundle-Id")
+        req.setValue(AnisetteConstants.Identity.clientAppName, forHTTPHeaderField: "X-Apple-Client-App-Name")
+        req.setValue(AnisetteConstants.Identity.appInfo, forHTTPHeaderField: "X-Apple-App-Info")
+        req.setValue(AnisetteConstants.Identity.xcodeVersion, forHTTPHeaderField: "X-Xcode-Version")
 
         return req
     }
